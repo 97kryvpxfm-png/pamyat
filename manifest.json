@@ -4,8 +4,8 @@
     "requires": [],
     "optional": [],
     "generate_interceptor": "pamyat_intercept",
-    "js": "index.js",
+    "js": "index.js?v=56",
     "css": "style.css",
-    "author": "Это абсолютно точно писал не клод",
+    "author": "",
     "version": "0.1.0"
 }

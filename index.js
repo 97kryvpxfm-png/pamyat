@@ -1,6 +1,5 @@
-import * as L from './lib.js?v=33';
-import { hideChatMessageRange } from '../../../chats.js';
-import { setPersonaDescription } from '../../../personas.js';
+import * as L from './lib.js?v=56';
+import { refreshSwipeButtons, saveChatConditional } from '../../../../script.js';
 import { power_user } from '../../../power-user.js';
 import { user_avatar } from '../../../personas.js';
 import { promptManager } from '../../../openai.js';
@@ -112,13 +111,13 @@ function heroes() {
         const group = c.groups.find((g) => g.id === c.groupId);
         for (const avatar of group?.members ?? []) {
             const ch = c.characters.find((x) => x.avatar === avatar);
-            if (ch) list.push({ kind: 'character', name: ch.name, avatar: ch.avatar, description: ch.data?.description ?? ch.description ?? '' });
+            if (ch) list.push({ role: 'bot', name: ch.name, description: ch.data?.description ?? ch.description ?? '' });
         }
     } else if (c.characterId !== undefined && c.characters[c.characterId]) {
         const ch = c.characters[c.characterId];
-        list.push({ kind: 'character', name: ch.name, avatar: ch.avatar, description: ch.data?.description ?? ch.description ?? '' });
+        list.push({ role: 'bot', name: ch.name, description: ch.data?.description ?? ch.description ?? '' });
     }
-    if (c.name1) list.push({ kind: 'persona', name: c.name1, avatar: user_avatar, description: power_user.persona_descriptions?.[user_avatar]?.description ?? power_user.persona_description ?? '' });
+    if (c.name1) list.push({ role: 'persona', name: c.name1, description: power_user.persona_descriptions?.[user_avatar]?.description ?? power_user.persona_description ?? '' });
     return list;
 }
 
@@ -169,7 +168,11 @@ async function loadMemory() {
         memory.chat = name;
         return;
     }
-    memory = Object.assign(L.emptyMemory(link.id), await readFile(memoryFile(link.id)));
+    const saved = await readFile(memoryFile(link.id));
+    if (chatName() !== name || (loadedChat === name && memory)) return;
+    memory = Object.assign(L.emptyMemory(link.id), saved);
+    const done = L.processedCount(c.chat, memory.processed);
+    const migrated = L.migrateChatVisibility(c.chat, memory, Math.min(done, c.chat.length - settings().keepLast));
     L.cleanCardKeys(memory);
     memory.chat = name;
     vectors = {};
@@ -182,6 +185,7 @@ async function loadMemory() {
         })
         .catch((e) => toast(e.message, 'error'))
         .finally(() => { if (loadedChat === name) vectorsLoading = null; });
+    if (migrated) await saveChatConditional();
 }
 
 // Привязка создаётся только при первой записи, чтобы чаты без памяти оставались нетронутыми.
@@ -197,24 +201,23 @@ const processed = () => (memory ? L.processedCount(ctx().chat, memory.processed)
 
 // ---------- Скрытие ----------
 
-async function hideProcessed() {
-    if (!memory || generating) return;
+async function updateVisibility(action = 'sync') {
+    if (!memory || (action === 'sync' && generating)) return;
     const chat = ctx().chat;
-    const end = Math.min(processed(), chat.length - settings().keepLast) - 1;
-    if (end < 0) return;
-    let start = -1;
-    let last = -1;
-    for (let i = 0; i <= end; i++) {
-        if (!chat[i].is_system) {
-            if (start < 0) start = i;
-            last = i;
+    const done = processed();
+    const end = Math.min(done, chat.length - settings().keepLast);
+    const { changed, toggled } = L.updateChatVisibility(chat, end, done, action);
+    if (toggled.size) {
+        for (const element of document.querySelectorAll('#chat .mes[mesid]')) {
+            const hidden = toggled.get(Number(element.getAttribute('mesid')));
+            if (hidden !== undefined) element.setAttribute('is_system', String(hidden));
         }
+        refreshSwipeButtons();
     }
-    if (start < 0) return;
-    await hideChatMessageRange(start, last, false);
-    memory.hiddenRanges.push([chat[start].send_date ?? '', chat[last].send_date ?? '']);
-    await saveMemory();
+    if (changed) await saveChatConditional();
 }
+
+const hideProcessed = () => updateVisibility();
 
 // ---------- Откат ----------
 
@@ -246,11 +249,10 @@ async function rollBack(i) {
     const target = points.points[i];
     const r = await new Popup(`Откатить до #${target.state.processed?.idx ?? 0}?`, POPUP_TYPE.CONFIRM, '', { okButton: 'Откатить', cancelButton: 'Не надо' }).show();
     if (r !== POPUP_RESULT.AFFIRMATIVE) return;
-    await unhideOurs();
     memory = L.rollTo(points, memory, i);
+    await hideProcessed();
     await saveMemory();
     await savePoints();
-    await hideProcessed();
     await vectorizeNew().catch((e) => console.warn('[Память] векторы', e));
     renderPanel();
 }
@@ -276,17 +278,6 @@ async function renderPoints() {
         }
         box.append(row);
     });
-}
-
-async function unhideOurs() {
-    const chat = ctx().chat;
-    for (const [a, b] of memory.hiddenRanges) {
-        const from = chat.findIndex((m) => String(m.send_date ?? '') === String(a));
-        const to = chat.findIndex((m) => String(m.send_date ?? '') === String(b));
-        if (from >= 0 && to >= from) await hideChatMessageRange(from, to, true);
-    }
-    memory.hiddenRanges = [];
-    await saveMemory();
 }
 
 // ---------- Запрос ----------
@@ -377,18 +368,45 @@ async function send(prompt) {
     }
 }
 
-// Оборванный ответ не повторяется: пришедшее остаётся, запрашивается только остальное, в том числе конец начатой части.
-async function sendWhole(prompt, onContinue) {
-    let got = '';
-    for (let i = 0; i < 4; i++) {
-        if (i) onContinue(i);
-        const text = await send(got ? L.promptContinue(prompt, got) : prompt);
-        if (text === null) return null;
-        if (!String(text ?? '').trim()) break;
-        got = got ? L.joinCut(got, text) : text;
-        if (L.isComplete(got)) return got;
+async function incompleteReplyDialog(canSplit) {
+    const { Popup, POPUP_TYPE, POPUP_RESULT } = ctx();
+    const result = await new Popup('Ответ обрезан или в нём повреждена разметка', POPUP_TYPE.CONFIRM, {
+        okButton: 'Повторить запрос',
+        cancelButton: 'Отложить',
+        defaultResult: POPUP_RESULT.CANCELLED,
+        customButtons: canSplit ? [{ text: 'Разбить', result: POPUP_RESULT.CUSTOM1 }] : [],
+    }).show();
+    if (result === POPUP_RESULT.AFFIRMATIVE) return 'retry';
+    if (result === POPUP_RESULT.CUSTOM1) return 'split';
+    return 'later';
+}
+
+// На один ответ максимум один короткий ремонт. Полный повтор только по кнопке.
+async function sendWhole(prompt, progress, canSplit = false) {
+    const owner = chatName();
+    for (;;) {
+        showProgress(progress);
+        let text;
+        try {
+            text = await send(prompt);
+            if (text === null || chatName() !== owner) return null;
+            if (L.isComplete(text)) return text;
+
+            const repair = L.replyRepair(String(text ?? ''));
+            if (repair) {
+                showProgress(`${progress}, исправление разметки`);
+                const replacement = await send(repair.prompt);
+                if (replacement === null || chatName() !== owner) return null;
+                const recovered = repair.complete(replacement);
+                if (recovered !== null) return recovered;
+            }
+        } finally {
+            hideProgress();
+        }
+        const action = await incompleteReplyDialog(canSplit);
+        if (chatName() !== owner || action === 'later') return null;
+        if (action === 'split') return '';
     }
-    return '';
 }
 
 // ---------- Векторы ----------
@@ -441,7 +459,7 @@ async function vectorizeNew() {
     const pieces = L.searchPieces(memory).map((p) => ({ id: p.id, text: `${p.head}. ${p.keys?.length ? `${p.keys.join(', ')}. ` : ''}${p.text}`, kind: 'a' }));
     const all = [
         ...pieces,
-        ...memory.cards.map((c) => ({ id: c.id, text: `${c.name}. ${c.text}`, kind: 'c' })),
+        ...memory.cards.filter((c) => c.type !== 'lore').map((c) => ({ id: c.id, text: `${c.name}. ${c.text}`, kind: 'c' })),
     ].map((x) => ({ ...x, h: L.hash(x.text) }));
     const key = vectorKey();
     const same = (v) => (v?.s ?? 'kobold') === key;
@@ -469,6 +487,9 @@ async function vectorizeNew() {
                     const found = need.length ? await embed(need.map((x) => x.text)) : [];
                     body.embeddings = Object.fromEntries(rows.map((x) => [x.text, need.includes(x) ? found[need.indexOf(x)] : vectors[x.id].v]));
                 }
+                // ST создаёт новый UUID даже для уже сохранённого хэша.
+                // При возврате к источнику заменяем прежние копии.
+                await vectorStore('delete', { collectionId: body.collectionId, hashes: body.items.map((x) => x.hash) });
                 await vectorStore('insert', body);
                 rows.forEach((item) => { vectors[item.id] = { h: item.h, s: key }; });
             }
@@ -495,32 +516,41 @@ function splitInHalf(from, to) {
 async function processRange(from, to, opts) {
     const chat = ctx().chat;
     const messages = L.batchMessages(chat, from, to);
+    const candidates = L.oocCandidates(chat, from, to);
     await ensureLink();
-    if (!messages.length) {
+    const promptMemory = L.withAuthorCorrections(memory, chat, from, to);
+    const newFacts = promptMemory !== memory;
+    if (!messages.length && !candidates.length) {
+        const seeded = newFacts ? await seedPoints() : null;
+        if (newFacts) memory.sections.facts = promptMemory.sections.facts;
         memory.processed = L.anchorOf(chat[to - 1], to - 1);
+        memory.inFlight = null;
         await saveMemory();
+        if (seeded) {
+            L.addPoint(seeded, memory);
+            await savePoints();
+        }
         return 'done';
     }
-    const flight = memory.inFlight?.from === from && memory.inFlight?.to === to ? memory.inFlight : { from, to, one: null };
+    const factHash = newFacts ? L.hash(promptMemory.sections.facts) : '';
+    const corrections = candidates.length ? L.hash(JSON.stringify([factHash, candidates])) : factHash;
+    const pending = memory.inFlight;
+    const flight = pending?.from === from && pending?.to === to && (pending.corrections ?? '') === corrections
+        ? pending : { from, to, corrections, one: null };
     const label = `${from}–${to - 1}`;
     const owner = chatName();
+    const parts = messages.length ? 2 : 1;
 
     const ask = async (part) => {
         if (opts.silent?.value) return true;
-        const answer = await askRequest(`Сейчас будет запрос: обработка сообщений ${label} (${part} из 2)`, Boolean(opts.silent));
+        const answer = await askRequest(`Сейчас будет запрос: обработка сообщений ${label} (${part} из ${parts})`, Boolean(opts.silent));
         if (answer.ok && answer.skip && opts.silent) opts.silent.value = true;
         return answer.ok;
     };
 
     const ask2 = async (prompt, part) => {
         if (!(await ask(part))) return { later: true };
-        showProgress(`${label}: запрос ${part} из 2`);
-        let text;
-        try {
-            text = await sendWhole(prompt, (n) => showProgress(`${label}: запрос ${part} из 2, продолжение ${n}`));
-        } finally {
-            hideProgress();
-        }
+        const text = await sendWhole(prompt, `${label}: запрос ${part} из ${parts}`, to - from > 1);
         if (text === null) return { later: true };
         // Пока шёл запрос, чат сменили: ответ не должен попасть в чужую память.
         if (chatName() !== owner) return { later: true };
@@ -529,18 +559,28 @@ async function processRange(from, to, opts) {
     };
 
     if (!flight.one) {
-        const r = await ask2(L.promptPartOne(memory, messages, heroNames(), heroes()), 1);
+        const r = await ask2(L.promptPartOne(promptMemory, messages, heroNames(), heroes(), candidates), 1);
         if (r.later) return 'later';
         if (r.cut) return 'split';
         flight.one = L.parsePartOne(r.text);
         memory.inFlight = flight;
         await saveMemory();
     }
-    const r = await ask2(L.promptPartTwo(memory, messages, heroes()), 2);
-    if (r.later) return 'later';
-    if (r.cut) return 'split';
-    const two = L.parsePartTwo(r.text);
+    let two = [];
+    if (messages.length) {
+        const archiveMemory = L.withOocClarifications(promptMemory, flight.one, candidates, to);
+        const r = await ask2(L.promptPartTwo(archiveMemory, messages, heroes()), 2);
+        if (r.later) return 'later';
+        if (r.cut) return 'split';
+        two = L.parsePartTwo(r.text);
+    }
     const seeded = await seedPoints();
+    const corrected = L.withAuthorCorrections(memory, chat, from, to);
+    const updated = L.withOocClarifications(corrected, flight.one, candidates, to);
+    if (updated !== memory) {
+        memory.sections.facts = updated.sections.facts;
+        memory.clarifications = updated.clarifications;
+    }
     const summary = L.applyResult(memory, flight.one, two, { from, to, heroes: heroNames(), settings: settings() });
     memory.processed = L.anchorOf(chat[to - 1], to - 1);
     memory.inFlight = null;
@@ -552,20 +592,13 @@ async function processRange(from, to, opts) {
     return 'done';
 }
 
-async function cutDialog() {
-    const { Popup, POPUP_TYPE, POPUP_RESULT } = ctx();
-    const r = await new Popup('Ответ обрезан', POPUP_TYPE.CONFIRM, '', { okButton: 'Разбить', cancelButton: 'Отложить' }).show();
-    return r === POPUP_RESULT.AFFIRMATIVE;
-}
-
 async function runBatch(size, opts = {}) {
     let from = processed();
     let to = L.resumeEnd(memory.inFlight, from, Math.min(from + size, ctx().chat.length));
     while (from < to) {
         const result = await processRange(from, to, opts);
         if (result !== 'split') return result;
-        // «Отложить» оставляет готовую первую часть: тот же кусок продолжится со второй.
-        if (to - from <= 1 || !(await cutDialog())) return 'later';
+        // Разбиение меняет границы пачки. Готовая первая часть относится к старым границам.
         memory.inFlight = null;
         to = splitInHalf(from, to);
     }
@@ -856,15 +889,8 @@ async function closeArc() {
     const answer = await askRequest('Сейчас будет запрос: закрытие арки', false);
     if (!answer.ok) return;
     const owner = chatName();
-    showProgress('Запрос: арка');
-    let text;
-    try {
-        text = await sendWhole(L.arcPrompt(memory, { arcEnd: memory.arcEnd }), (n) => showProgress(`Запрос: арка, продолжение ${n}`));
-    } finally {
-        hideProgress();
-    }
+    const text = await sendWhole(L.arcPrompt(memory, { arcEnd: memory.arcEnd }), 'Запрос: арка');
     if (text === null || chatName() !== owner) return;
-    if (!L.isComplete(text)) return toast('Ответ обрезан', 'error');
     // Своя точка: прежняя остаётся несжатой, к ней можно откатиться.
     const seeded = await seedPoints();
     const summary = L.applyArc(memory, L.parsePartOne(text), { to: processed() });
@@ -878,138 +904,9 @@ async function closeArc() {
     await resultDialog(summary);
 }
 
-// Только по кнопке. Запись в анкету только после «Применить», старая остаётся снимком.
-async function updateHeroes() {
-    const chat = ctx().chat;
-    if (L.isBehind(chat.length, processed(), settings())) return toast('Сначала пройти чат', 'warning');
-    const list = heroes();
-    const tail = L.batchMessages(chat, processed(), chat.length);
-    const since = L.archiveSince(memory, list);
-    let brief = false;
-    if (L.archiveLength(since) > L.BIG_ARCHIVE) {
-        const { Popup, POPUP_TYPE, POPUP_RESULT } = ctx();
-        const r = await new Popup(esc(`Архив с прошлого обновления: ${Math.round(L.archiveLength(since) / 1000)} тыс. знаков`), POPUP_TYPE.CONFIRM, '', { okButton: 'Кратко', cancelButton: 'Полностью' }).show();
-        brief = r === POPUP_RESULT.AFFIRMATIVE;
-    }
-    const chunks = brief ? [L.briefArchive(since)] : L.archiveChunks(since);
-    const owner = chatName();
-    // Черновик передаётся от части к части: каждый следующий запрос дополняет предыдущий.
-    const drafts = list.map((h) => ({ ...h }));
-    let parsed = null;
-    const failed = {};
-    const labels = {};
-    for (let i = 0; i < chunks.length; i++) {
-        const label = chunks.length > 1 ? ` (${i + 1} из ${chunks.length})` : '';
-        const answer = await askRequest(`Сейчас будет запрос: обновление героев${label}`, false);
-        if (!answer.ok) return;
-        showProgress(`Запрос: герои${label}`);
-        let text;
-        try {
-            text = await sendWhole(L.heroPrompt(memory, drafts, { tail: i === chunks.length - 1 ? tail : [], template: settings().heroTemplate, archive: chunks[i], brief }));
-        } finally {
-            hideProgress();
-        }
-        if (text === null || chatName() !== owner) return;
-        if (!L.isComplete(text)) return toast('Ответ обрезан', 'error');
-        parsed = L.parseArc(text);
-        for (const d of parsed.descriptions) {
-            const draft = drafts.find((h) => h.name === d.name);
-            if (draft) draft.description = d.text;
-        }
-        for (const draft of drafts) {
-            const applied = L.applyHeroEdits(draft.description, parsed.edits[draft.name], { char: ctx().name2, user: ctx().name1 });
-            draft.description = applied.text;
-            failed[draft.name] = [...(failed[draft.name] ?? []), ...applied.failed];
-            if (parsed.labels[draft.name]) labels[draft.name] = parsed.labels[draft.name];
-        }
-    }
-    for (const draft of drafts) {
-        const hero = list.find((h) => h.name === draft.name);
-        // Правки не легли: окно всё равно, чтобы было видно «Не применено».
-        if (draft.description === hero.description && !failed[draft.name]?.length) continue;
-        const fromRewrite = parsed?.descriptions?.find((d) => d.name === draft.name);
-        await reviewDescription(hero, { text: draft.description, ...labels[draft.name], ...(fromRewrite ? { label: fromRewrite.label, oldLabel: fromRewrite.oldLabel } : {}) }, failed[draft.name] ?? []);
-    }
-}
-
-async function writeDescription(hero, text) {
-    const c = ctx();
-    if (hero.kind === 'character') {
-        const res = await fetch('/api/characters/merge-attributes', {
-            method: 'POST',
-            headers: c.getRequestHeaders(),
-            body: JSON.stringify({ avatar: hero.avatar, description: text, data: { description: text } }),
-        });
-        if (!res.ok) throw new Error(`Описание не сохранено: ${res.status}`);
-        const ch = c.characters.find((x) => x.avatar === hero.avatar);
-        if (ch) {
-            ch.description = text;
-            if (ch.data) ch.data.description = text;
-        }
-        const field = document.querySelector('#description_textarea');
-        if (field && c.characters[c.characterId]?.avatar === hero.avatar) field.value = text;
-    } else {
-        power_user.persona_description = text;
-        if (power_user.persona_descriptions?.[hero.avatar]) power_user.persona_descriptions[hero.avatar].description = text;
-        const field = document.querySelector('#persona_description');
-        if (field) field.value = text;
-        setPersonaDescription();
-        c.saveSettingsDebounced();
-    }
-}
-
-async function reviewDescription(hero, proposal, failed = []) {
-    const { Popup, POPUP_TYPE, POPUP_RESULT } = ctx();
-    const root = document.createElement('div');
-    const bad = L.findForbidden(proposal.text);
-    const limit = L.descriptionLimit(hero.description);
-    const over = proposal.text.length > limit ? `${proposal.text.length} из ${limit} символов` : '';
-    const lost = L.lostSentences(hero.description, proposal.text);
-    const notes = [[...bad, over].filter(Boolean).join(', '), failed.length ? `Не применено: ${failed.join(' | ')}` : '', lost.length ? `Изменено предложений: ${lost.length}` : ''].filter(Boolean);
-    root.innerHTML = `<h3>${esc(hero.name)}</h3>${notes.map((n) => `<div class="pamyat-warn">${esc(n)}</div>`).join('')}<div class="pamyat-compare"><div><b>Старое</b><textarea readonly class="text_pole">${esc(hero.description)}</textarea></div><div><b>Новое</b><textarea class="text_pole pamyat-new">${esc(proposal.text)}</textarea></div></div>`;
-    const area = root.querySelector('.pamyat-new');
-    const r = await new Popup(root, POPUP_TYPE.CONFIRM, '', { okButton: 'Применить', cancelButton: 'Не надо', allowVerticalScrolling: true, wide: true }).show();
-    if (r !== POPUP_RESULT.AFFIRMATIVE) return;
-    memory.snapshots.push({ id: `s${Date.now()}`, who: hero.name, avatar: hero.avatar, kind: hero.kind, label: proposal.oldLabel || memory.heroLabels?.[hero.name] || `${hero.name}, до: ${proposal.label || 'обновления'}`, text: hero.description });
-    await backupHero(hero, proposal.oldLabel || 'до обновления');
-    await writeDescription(hero, area.value);
-    memory.heroLabels = { ...memory.heroLabels, [hero.name]: proposal.label };
-    memory.heroArchiveAt = { ...memory.heroArchiveAt, [hero.name]: memory.archive.length };
-    await vectorizeNew();
-    await saveMemory();
-    renderPanel();
-}
-
-// Бэкап анкет: свой файл на героя, не зависит от чата, памяти и сброса.
-const backupFile = (hero) => `pamyat_backup_${L.hash(`${hero.kind}:${hero.avatar}`)}.json`;
-const readBackups = async (hero) => (await readFile(backupFile(hero))) ?? [];
-
-async function backupHero(hero, label) {
-    const list = await readBackups(hero);
-    if (list.at(-1)?.text === hero.description) return;
-    list.push({ at: new Date().toISOString(), label, name: hero.name, text: hero.description });
-    await writeFile(backupFile(hero), list);
-}
-
-async function restoreBackup(hero, entry) {
-    const { Popup, POPUP_TYPE, POPUP_RESULT } = ctx();
-    const result = await new Popup(esc(`Вернуть анкету: ${entry.label}?`), POPUP_TYPE.CONFIRM, '', { okButton: 'Вернуть', cancelButton: 'Отмена' }).show();
-    if (result !== POPUP_RESULT.AFFIRMATIVE) return;
-    // Текущая тоже сохраняется: возврат можно отменить.
-    await backupHero(hero, 'до возврата');
-    await writeDescription(hero, entry.text);
-    toast('Анкета возвращена');
-    renderPanel();
-}
-
-async function renderBackups() {
-    const box = document.querySelector('#pamyat_snapshots');
+async function renderLoreBackups() {
+    const box = document.querySelector('#pamyat_lore_backups');
     if (!box) return;
-    const rows = [];
-    for (const hero of memory ? heroes() : []) {
-        const list = await readBackups(hero).catch(() => []);
-        for (const entry of [...list].reverse()) rows.push({ hero, entry });
-    }
     const worlds = new Set((memory?.cards ?? []).map((x) => x.source?.world).filter(Boolean));
     const loreRows = [];
     for (const world of worlds) loreRows.push(...[...((await readFile(loreBackupFile(world)).catch(() => null)) ?? [])].reverse());
@@ -1019,14 +916,6 @@ async function renderBackups() {
         row.className = 'pamyat-card';
         row.innerHTML = `<summary>${esc(entry.world)}: ${esc(entry.name)}</summary><div class="menu_button">Вернуть</div><div>${esc(entry.text)}</div>`;
         row.querySelector('.menu_button').addEventListener('click', () => restoreLore(entry).catch((e) => toast(e.message, 'error')));
-        box.append(row);
-    }
-    for (const { hero, entry } of rows) {
-        const row = document.createElement('details');
-        row.className = 'pamyat-card';
-        const when = new Date(entry.at).toLocaleString('ru-RU', { dateStyle: 'short', timeStyle: 'short' });
-        row.innerHTML = `<summary>${esc(hero.name)}, ${esc(entry.label)}, ${esc(when)}</summary><div class="menu_button">Вернуть</div><div>${esc(entry.text)}</div>`;
-        row.querySelector('.menu_button').addEventListener('click', () => restoreBackup(hero, entry).catch((e) => toast(e.message, 'error')));
         box.append(row);
     }
 }
@@ -1164,28 +1053,43 @@ function onLoreLoaded({ globalLore, characterLore, chatLore, personaLore }) {
 
 // ---------- Вставка в промпт ----------
 
-function rankByWords(query) {
-    const found = L.keywordRank(L.searchPieces(memory), query);
-    return { archive: found.map((x) => x.p), cards: [], scores: {} };
+function rankByWords(query, pieces) {
+    return L.keywordRank(pieces, query).map((x) => x.p);
 }
 
-async function rank(query) {
-    if (settings().vectorSource === 'none') return rankByWords(query);
+async function rank(query, archiveQuery, pieces) {
+    const distinct = archiveQuery !== query;
+    const byWords = () => {
+        const archive = rankByWords(query, pieces);
+        return { archive, focused: distinct ? rankByWords(archiveQuery, pieces) : [], cards: [], scores: {} };
+    };
+    if (settings().vectorSource === 'none') return byWords();
     try {
-        const embeddings = settings().vectorSource === 'kobold' ? { [query]: (await embed([query], { timeout: 10000 }))[0] } : undefined;
-        const ask = (collectionId, topK, threshold) => vectorStore('query', { collectionId, searchText: query, topK, threshold, embeddings }, 15000);
-        const [a, c] = await Promise.all([ask(archiveCollection(), settings().piecesTop, 0), ask(cardCollection(), settings().cardsTop, settings().scoreMin)]);
+        const searches = distinct ? [query, archiveQuery] : [query];
+        let embeddings;
+        if (settings().vectorSource === 'kobold') {
+            const values = await embed(searches, { timeout: 10000 });
+            embeddings = Object.fromEntries(searches.map((search, i) => [search, values[i]]));
+        }
+        const ask = (collectionId, searchText, topK, threshold) => vectorStore('query', { collectionId, searchText, topK, threshold, embeddings }, 15000);
+        const askArchive = (search) => ask(archiveCollection(), search, settings().piecesTop, 0);
+        const [a, c, f] = await Promise.all([
+            askArchive(query),
+            ask(cardCollection(), query, settings().cardsTop, settings().scoreMin),
+            distinct ? askArchive(archiveQuery) : null,
+        ]);
         const byHash = (list) => new Map(list.map((x) => [L.numericHash(vectors[x.id]?.h ?? ''), x]));
-        const pieces = byHash(L.searchPieces(memory));
-        const known = byHash(memory.cards);
+        const known = byHash(memory.cards.filter((c) => c.type !== 'lore'));
+        const archivePieces = byHash(pieces);
         return {
-            archive: (a.hashes ?? []).map((h) => pieces.get(Number(h))).filter(Boolean),
-            cards: (c.metadata ?? []).map((m) => known.get(Number(m.hash))).filter(Boolean),
+            archive: L.uniqueVectorHits(a.hashes, archivePieces),
+            focused: L.uniqueVectorHits(f?.hashes, archivePieces),
+            cards: L.uniqueVectorHits((c.metadata ?? []).map((m) => m.hash), known),
             scores: {},
         };
     } catch (e) {
         console.warn('[Память] поиск недоступен', e);
-        return rankByWords(query);
+        return byWords();
     }
 }
 
@@ -1201,16 +1105,16 @@ async function countTokens(text) {
 }
 
 // Считать токенайзером на каждом шаге урезания долго: поправка считается по целому тексту.
-async function fitToLimit(cardList, archiveList, ranks) {
+async function fitToLimit(promptMemory, cardList, archiveList, ranks) {
     const limit = settings().memoryLimit;
-    const whole = L.buildPrompt(memory, cardList, archiveList);
+    const whole = L.buildPrompt(promptMemory, cardList, archiveList);
     let fit = { cards: cardList, archive: archiveList };
     let real = await countTokens(whole);
     for (let i = 0; i < 3 && real > limit; i++) {
-        const text = L.buildPrompt(memory, fit.cards, fit.archive);
+        const text = L.buildPrompt(promptMemory, fit.cards, fit.archive);
         const ratio = (await countTokens(text)) / L.tokensOf(text);
-        fit = L.fitMemory(memory, fit.cards, fit.archive, Math.floor(limit / ratio) - (i * 50), ranks);
-        real = await countTokens(L.buildPrompt(memory, fit.cards, fit.archive));
+        fit = L.fitMemory(promptMemory, fit.cards, fit.archive, Math.floor(limit / ratio) - (i * 50), ranks);
+        real = await countTokens(L.buildPrompt(promptMemory, fit.cards, fit.archive));
     }
     return fit;
 }
@@ -1228,35 +1132,40 @@ globalThis.pamyat_intercept = async function (chat, _size, abort, type) {
     const clear = () => {
         macroText = '';
         c.setExtensionPrompt(MODULE, '', 0, 0);
-    };
-    if (!settings().enabled) {
         c.setExtensionPrompt(ESSENCE_KEY, '', 1, 0, false, 0);
-        return clear();
-    }
+    };
+    if (!settings().enabled) return clear();
     await ensureMemory();
-    const essenceText = L.essenceBlock(memory, heroNames());
-    // Сразу после чата, глубина 0: 1 это «в чате», 0 это роль system.
-    c.setExtensionPrompt(ESSENCE_KEY, essenceText, 1, 0, false, 0);
     // Отставшая память тоже идёт в игру: обработанное скрыто, без неё оно пропало бы из промпта.
     if (!memory || !memory.id) return clear();
-    const query = chat.slice(-3).map((m) => L.stripOoc(m.mes)).join('\n').slice(-3000);
-    const { archive, cards: ranked, scores } = await rank(query);
+    const promptMemory = L.withAuthorCorrections(memory, c.chat, processed());
+    const messages = L.archiveContextMessages(chat);
+    const query = messages.join('\n').slice(-3000);
+    const pieces = L.searchPieces(memory);
+    const archiveQuery = L.archiveSearchQuery(chat, query);
+    const { archive, focused, cards: ranked, scores } = await rank(query, archiveQuery, pieces);
+    const recalled = L.recallArchive(pieces, { query: archiveQuery, messages, archive, focused, heroes: heroNames(), limit: settings().piecesTop });
     const extraIds = (type === 'regenerate' || type === 'swipe') ? blind.ids : [];
-    const why = L.explainCards(memory, { query, ranked, extraIds, settings: settings(), scores, heroes: heroNames() });
-    const fit = await fitToLimit([...why.keys()], archive.slice(0, settings().piecesTop), L.cardRanks(why, query));
+    const why = L.explainCards(memory, { query, loreQuery: archiveQuery, ranked, extraIds, settings: settings(), scores, heroes: heroNames() });
+    const fit = await fitToLimit(promptMemory, [...why.keys()], recalled, L.cardRanks(why, query));
     const cards = fit.cards;
     const top = fit.archive.sort((a, b) => (a.from ?? 0) - (b.from ?? 0));
     fired.cards = cards.map((x) => ({ id: x.id, name: x.name, card: x, always: why.get(x).includes('всегда'), link: why.get(x).every((w) => w.startsWith('связь')) ? why.get(x)[0] : '', text: x.text }));
     fired.archive = top.map((a) => ({ id: a.id, name: L.entryTitle(a.text), text: a.text }));
     findPhrases(fired, query);
     lastInjected = new Set(cards.map((x) => x.id));
-    const text = L.buildPrompt(memory, cards, top);
+    const text = L.buildPrompt(promptMemory, cards, top);
+    const essenceText = L.essenceBlock(memory, heroNames());
+    const afterChat = [essenceText, text ? L.SCENE_RULE : ''].filter(Boolean).join('\n\n');
+    // Суть и правило сцены идут сразу после чата, в роли system.
+    c.setExtensionPrompt(ESSENCE_KEY, afterChat, 1, 0, false, 0);
     const owner = fired;
-    const base = await countTokens(L.buildPrompt(memory, [], []));
-    const withCards = await countTokens(L.buildPrompt(memory, cards, []));
+    const base = await countTokens(L.buildPrompt(promptMemory, [], []));
+    const withCards = await countTokens(L.buildPrompt(promptMemory, cards, []));
     const all = await countTokens(text);
-    const essence = await countTokens(L.essenceBlock(memory, heroNames()));
-    owner.tokens = { all: all + essence, base, cards: withCards - base, archive: all - withCards, essence };
+    const essence = await countTokens(essenceText);
+    const ending = await countTokens(afterChat);
+    owner.tokens = { all: all + ending, base: base + ending - essence, cards: withCards - base, archive: all - withCards, essence };
     renderFired();
     macroSlot = currentSlot();
     if (macroSlot === 'main') {
@@ -1362,7 +1271,7 @@ function renderPanel() {
     renderCards();
     const arc = document.querySelector('#pamyat_archive');
     arc.innerHTML = (memory?.archive ?? []).map((a) => `<details><summary>${esc(a.head)}</summary><div>${esc(a.ru ?? a.text)}</div></details>`).join('');
-    renderBackups().catch((e) => console.warn('[Память] бэкап', e));
+    renderLoreBackups().catch((e) => console.warn('[Память] бэкап', e));
 }
 
 function renderEssence() {
@@ -1391,6 +1300,11 @@ function renderCards() {
         el.className = 'pamyat-card';
         el.innerHTML = `<summary>${esc(card.name)}</summary>
             <input class="text_pole pamyat-name" placeholder="Имя">
+            <select class="text_pole pamyat-type" aria-label="Тип">
+                <option value="person">Персонаж</option>
+                <option value="place">Место</option>
+                <option value="lore">Лор</option>
+            </select>
             <input class="text_pole pamyat-line" placeholder="Строка">
             <input class="text_pole pamyat-keys" placeholder="Ключи">
             <textarea class="text_pole pamyat-text"></textarea>
@@ -1401,22 +1315,30 @@ function renderCards() {
             ${card.versions?.length ? '<div class="menu_button pamyat-back">Вернуть</div>' : ''}
             <div class="menu_button pamyat-del">Удалить</div>`;
         el.querySelector('.pamyat-name').value = card.name;
+        const type = el.querySelector('.pamyat-type');
+        type.value = ['lore', 'place'].includes(card.type) ? card.type : 'person';
         el.querySelector('.pamyat-line').value = card.line ?? '';
         el.querySelector('.pamyat-keys').value = (card.keys ?? []).join(', ');
         el.querySelector('.pamyat-text').value = card.text ?? '';
-        el.querySelector('.pamyat-always').checked = Boolean(card.always);
+        const always = el.querySelector('.pamyat-always');
+        always.disabled = type.value === 'lore';
+        always.checked = !always.disabled && Boolean(card.always);
         el.querySelector('.pamyat-locked').checked = Boolean(card.locked);
         const save = async () => {
             card.name = el.querySelector('.pamyat-name').value.trim() || card.name;
+            card.type = type.value;
             card.line = L.cleanDash(el.querySelector('.pamyat-line').value);
-            card.keys = el.querySelector('.pamyat-keys').value.split(',').map((x) => x.trim()).filter(Boolean);
+            const keys = el.querySelector('.pamyat-keys').value.split(',').map((x) => x.trim()).filter(Boolean);
+            card.keys = card.type === 'lore' ? L.cleanLoreKeys(keys) : keys;
             card.text = L.cleanDash(el.querySelector('.pamyat-text').value);
-            card.always = el.querySelector('.pamyat-always').checked;
+            always.disabled = card.type === 'lore';
+            if (always.disabled) always.checked = false;
+            card.always = always.checked;
             card.locked = el.querySelector('.pamyat-locked').checked;
             await saveMemory();
             await vectorizeNew();
         };
-        el.querySelectorAll('input, textarea').forEach((x) => x.addEventListener('change', save));
+        el.querySelectorAll('input, textarea, select').forEach((x) => x.addEventListener('change', save));
         el.querySelector('.pamyat-del').addEventListener('click', async () => {
             memory.cards.splice(memory.cards.indexOf(card), 1);
             delete vectors[card.id];
@@ -1558,7 +1480,7 @@ async function resetDialog() {
     const result = await new Popup('Сбросить память этого чата?', POPUP_TYPE.CONFIRM, '', { okButton: 'Сбросить', cancelButton: 'Отмена' }).show();
     if (result !== POPUP_RESULT.AFFIRMATIVE) return;
     // Всё назад: скрытое расширением открывается, иначе эти сообщения пропали бы из игры вместе с памятью.
-    await unhideOurs();
+    await updateVisibility('reset');
     for (const collectionId of [archiveCollection(), cardCollection()]) {
         await fetch('/api/vector/purge', { method: 'POST', headers: ctx().getRequestHeaders(), body: JSON.stringify({ collectionId }) }).catch(() => {});
     }
@@ -1686,7 +1608,6 @@ function mountPanel() {
                 <div class="menu_button" id="pamyat_pass">Пройти чат</div>
                 <div class="menu_button displayNone" id="pamyat_stop">Стоп</div>
                 <div class="menu_button" id="pamyat_arc">Закрыть арку</div>
-                <div class="menu_button" id="pamyat_heroes">Обновить героев</div>
                 <div class="menu_button" id="pamyat_unhide">Открыть скрытое</div>
                 <div class="menu_button" id="pamyat_import">Лорбук</div>
                 <div class="menu_button" id="pamyat_lore_sync">В лорбук</div>
@@ -1699,10 +1620,9 @@ function mountPanel() {
             <details class="pamyat-fold"><summary>Уточнения <span id="pamyat_clar_n"></span></summary><div id="pamyat_clar"></div></details>
             <details class="pamyat-fold"><summary>Карточки <span id="pamyat_cards_n"></span></summary><div class="menu_button" id="pamyat_add_card">Добавить</div><div id="pamyat_cards"></div></details>
             <details class="pamyat-fold"><summary>Архив <span id="pamyat_archive_n"></span></summary><div id="pamyat_archive"></div></details>
-            <details class="pamyat-fold"><summary>Прошлые анкеты</summary><div id="pamyat_snapshots"></div></details>
+            <details class="pamyat-fold"><summary>Версии лорбука</summary><div id="pamyat_lore_backups"></div></details>
             <h4>Настройки</h4>
             <div id="pamyat_settings"></div>
-            <h4>Шаблон анкеты</h4><textarea class="text_pole" id="pamyat_template"></textarea>
             <div class="pamyat-row"><label>Подключение</label><select class="text_pole" id="pamyat_profile"></select></div>
             <div class="pamyat-row displayNone" id="pamyat_model_row"><label>Модель</label><select class="text_pole" id="pamyat_model"></select><input class="text_pole displayNone" id="pamyat_model_manual" autocomplete="off"><div class="menu_button" id="pamyat_models">Список</div><span id="pamyat_models_status"></span></div>
             <div class="pamyat-row"><label>Векторы</label><select class="text_pole" id="pamyat_vsource"><option value="kobold">Кобольд</option><option value="ollama">Оллама</option><option value="google">Гугл</option><option value="none">Без векторов</option></select></div>
@@ -1760,12 +1680,6 @@ function mountPanel() {
         });
         box.append(row);
     }
-    const template = panel.querySelector('#pamyat_template');
-    template.value = s.heroTemplate;
-    template.addEventListener('change', () => {
-        settings().heroTemplate = template.value;
-        ctx().saveSettingsDebounced();
-    });
     renderProfiles();
     const profileSelect = panel.querySelector('#pamyat_profile');
     profileSelect.addEventListener('change', () => {
@@ -1811,13 +1725,9 @@ function mountPanel() {
         await ensureMemory();
         if (memory) await closeArc();
     })));
-    panel.querySelector('#pamyat_heroes').addEventListener('click', () => (generating ? toast('Идёт ответ', 'warning') : withBusy(async () => {
-        await ensureMemory();
-        if (memory) await updateHeroes();
-    })));
     panel.querySelector('#pamyat_unhide').addEventListener('click', async () => {
-        await ensureMemory();
-        if (memory) await unhideOurs();
+        await loadMemory();
+        await updateVisibility('open');
     });
     panel.querySelector('#pamyat_import').addEventListener('click', () => importDialog().catch((e) => toast(e.message, 'error')));
     panel.querySelector('#pamyat_lore_sync').addEventListener('click', () => syncLore().catch((e) => toast(e.message, 'error')));
